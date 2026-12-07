@@ -2,9 +2,7 @@
 
 **COS 470/452 · Sultan Alluhaidan**
 
-computer graphics labs covering JavaScript and WebGL2, from drawing a point to rendering a transparent 3D scene.
-
-Each link opens the live GitHub Pages demo. The graphics demos need a browser with WebGL2 support.
+Computer graphics labs using HTML, JavaScript, and WebGL, from drawing a point to rendering a transparent 3D scene.
 
 ## Weekly demos
 
