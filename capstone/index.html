@@ -53,24 +53,87 @@ canvas:active { cursor: grabbing; }
 const canvas = document.getElementById('scene');
 const gl = canvas.getContext('webgl2', { alpha: false });
 
+const skySource = `
+  uniform vec3 u_sun;
+  uniform vec3 u_moon;
+  uniform float u_daylight;
+
+  vec3 skyColor(vec3 ray) {
+    float height = smoothstep(-0.05, 0.55, ray.y);
+    vec3 horizon = mix(vec3(0.10, 0.15, 0.25), vec3(0.68, 0.80, 0.83), u_daylight);
+    vec3 zenith = mix(vec3(0.02, 0.04, 0.10), vec3(0.24, 0.47, 0.67), u_daylight);
+    float twilight = 1.0 - smoothstep(0.01, 0.27, abs(u_sun.y));
+    float facingSun = max(dot(ray, u_sun), 0.0);
+    vec3 dusk = vec3(0.40, 0.16, 0.05) * twilight * pow(facingSun, 5.0);
+    return mix(horizon, zenith, height) + dusk;
+  }
+`;
+
+const skyVertex = `#version 300 es
+  out vec2 v_screen;
+  const vec2 points[3] = vec2[3](vec2(-1, -1), vec2(3, -1), vec2(-1, 3));
+  void main() {
+    v_screen = points[gl_VertexID];
+    gl_Position = vec4(v_screen, 0, 1);
+  }
+`;
+
+const skyFragment = `#version 300 es
+  precision highp float;
+  in vec2 v_screen;
+  uniform vec3 u_forward;
+  uniform vec3 u_right;
+  uniform vec3 u_up;
+  uniform vec2 u_viewSize;
+  out vec4 outColor;
+  ${skySource}
+
+  void main() {
+    vec3 ray = normalize(u_forward + u_right * v_screen.x * u_viewSize.x
+                         + u_up * v_screen.y * u_viewSize.y);
+    float sun = max(dot(ray, u_sun), 0.0);
+    float moon = max(dot(ray, u_moon), 0.0);
+    float sunVisible = smoothstep(-0.025, 0.025, u_sun.y);
+    float moonVisible = smoothstep(-0.025, 0.025, u_moon.y);
+    vec3 color = skyColor(ray);
+    color += vec3(1.0, 0.66, 0.30) * sunVisible
+             * (0.28 * pow(sun, 36.0) + smoothstep(0.9995, 0.9997, sun));
+    color += vec3(0.64, 0.77, 1.0) * moonVisible
+             * (0.14 * pow(moon, 80.0) + smoothstep(0.9995, 0.9997, moon));
+    outColor = vec4(color, 1.0);
+  }
+`;
+
 const vertexSource = `#version 300 es
   layout(location = 0) in vec3 a_position;
   layout(location = 1) in vec3 a_color;
+  layout(location = 2) in vec3 a_normal;
   uniform mat4 u_mvp;
   out vec3 v_color;
+  out vec3 v_normal;
   void main() {
     gl_Position = u_mvp * vec4(a_position, 1.0);
     v_color = a_color;
+    v_normal = a_normal;
   }
 `;
 
 const fragmentSource = `#version 300 es
   precision mediump float;
   in vec3 v_color;
+  in vec3 v_normal;
+  uniform vec3 u_sun;
+  uniform vec3 u_moon;
+  uniform float u_daylight;
   uniform float u_alpha;
   out vec4 outColor;
   void main() {
-    outColor = vec4(v_color, u_alpha);
+    vec3 normal = normalize(v_normal);
+    float sun = max(dot(normal, u_sun), 0.0) * smoothstep(0.0, 0.10, u_sun.y);
+    float moon = max(dot(normal, u_moon), 0.0) * smoothstep(0.0, 0.10, u_moon.y);
+    vec3 ambient = mix(vec3(0.23, 0.30, 0.47), vec3(0.62, 0.66, 0.68), u_daylight);
+    vec3 light = ambient + sun * vec3(0.95, 0.78, 0.60) + moon * vec3(0.17, 0.25, 0.43);
+    outColor = vec4(v_color * light, u_alpha);
   }
 `;
 
@@ -134,8 +197,25 @@ function makeCamera(yaw, pitch, distance) {
   const eye = forward.map(value => -value * distance);
   const right = normalize(cross(forward, [0, 1, 0]));
   const up = cross(right, forward);
-  return [right[0], up[0], -forward[0], 0, right[1], up[1], -forward[1], 0,
+  const view = [right[0], up[0], -forward[0], 0, right[1], up[1], -forward[1], 0,
     right[2], up[2], -forward[2], 0, -dot(right, eye), -dot(up, eye), dot(forward, eye), 1];
+  return { forward, right, up, view };
+}
+
+function addTriangle(vertices, a, b, c, color) {
+  const ab = b.map((value, i) => value - a[i]);
+  const ac = c.map((value, i) => value - a[i]);
+  // find which way the triangle faces
+  const normal = normalize(cross(ab, ac));
+  for (const point of [a, b, c]) vertices.push(...point, ...color, ...normal);
+}
+
+function lightDirection(hour, offset) {
+  const height = Math.sin((hour - 6) * Math.PI / 12);
+  const elevation = 0.49 * height * Math.abs(height);
+  const azimuth = offset + (hour - 8) * 0.095;
+  return [Math.sin(azimuth) * Math.cos(elevation), Math.sin(elevation),
+    -Math.cos(azimuth) * Math.cos(elevation)];
 }
 
 function makeIsland() {
@@ -166,10 +246,11 @@ function makeIsland() {
     const b = grassEdge[next];
     const c = sandEdge[i];
     const d = sandEdge[next];
-    for (const point of [center, b, a]) vertices.push(...point, ...grass);
-    for (const point of [a, d, c, a, b, d, c, d, bottom[next], c, bottom[next], bottom[i]]) {
-      vertices.push(...point, ...sand);
-    }
+    addTriangle(vertices, center, b, a, grass);
+    addTriangle(vertices, a, d, c, sand);
+    addTriangle(vertices, a, b, d, sand);
+    addTriangle(vertices, c, d, bottom[next], sand);
+    addTriangle(vertices, c, bottom[next], bottom[i], sand);
   }
   return vertices;
 }
@@ -178,7 +259,8 @@ function makeWater() {
   const color = [0.08, 0.38, 0.53];
   const corners = [[-100, 0, -100], [-100, 0, 100], [100, 0, -100], [100, 0, 100]];
   const vertices = [];
-  for (const index of [0, 1, 2, 2, 1, 3]) vertices.push(...corners[index], ...color);
+  addTriangle(vertices, corners[0], corners[1], corners[2], color);
+  addTriangle(vertices, corners[2], corners[1], corners[3], color);
   return vertices;
 }
 
@@ -188,17 +270,31 @@ function makeMesh(vertices) {
   gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.STATIC_DRAW);
   const bytes = Float32Array.BYTES_PER_ELEMENT;
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 3; i++) {
     gl.enableVertexAttribArray(i);
-    gl.vertexAttribPointer(i, 3, gl.FLOAT, false, 6 * bytes, i * 3 * bytes);
+    gl.vertexAttribPointer(i, 3, gl.FLOAT, false, 9 * bytes, i * 3 * bytes);
   }
-  return { vao, count: vertices.length / 6 };
+  return { vao, count: vertices.length / 9 };
+}
+
+function getUniforms(program, names) {
+  const uniforms = {};
+  for (const name of names) uniforms[name] = gl.getUniformLocation(program, 'u_' + name);
+  return uniforms;
+}
+
+function setLight(uniforms, sun, moon, daylight) {
+  gl.uniform3fv(uniforms.sun, sun);
+  gl.uniform3fv(uniforms.moon, moon);
+  gl.uniform1f(uniforms.daylight, daylight);
 }
 
 function start() {
-  const program = createProgram(vertexSource, fragmentSource);
-  const mvp = gl.getUniformLocation(program, 'u_mvp');
-  const alpha = gl.getUniformLocation(program, 'u_alpha');
+  const sky = createProgram(skyVertex, skyFragment);
+  const scene = createProgram(vertexSource, fragmentSource);
+  const skyVao = gl.createVertexArray();
+  const skyUniforms = getUniforms(sky, ['forward', 'right', 'up', 'viewSize', 'sun', 'moon', 'daylight']);
+  const sceneUniforms = getUniforms(scene, ['mvp', 'alpha', 'sun', 'moon', 'daylight']);
   const island = makeMesh(makeIsland());
   const water = makeMesh(makeWater());
 
@@ -247,10 +343,7 @@ function start() {
   canvas.addEventListener('pointercancel', endDrag);
   canvas.addEventListener('lostpointercapture', endDrag);
 
-  gl.enable(gl.DEPTH_TEST);
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-  gl.clearColor(0.34, 0.55, 0.68, 1);
-  gl.useProgram(program);
 
   function frame(timestamp) {
     // use elapsed seconds so the clock runs at the same speed on different screens
@@ -278,19 +371,41 @@ function start() {
     gl.viewport(0, 0, width, height);
 
     const aspect = width / height;
-    const fov = 2 * Math.atan(Math.max(0.50, 0.44 / aspect));
-    const view = makeCamera(yaw, pitch, 8.9);
-    gl.uniformMatrix4fv(mvp, false, multiply(perspective(fov, aspect, 0.1, 250), view));
+    const halfView = Math.max(0.50, 0.44 / aspect);
+    const fov = 2 * Math.atan(halfView);
+    const camera = makeCamera(yaw, pitch, 8.9);
+    const mvp = multiply(perspective(fov, aspect, 0.1, 250), camera.view);
+
+    // move the sun and moon with the clock
+    const day = 24 * 3600000;
+    const hour = ((time % day + day) % day) / 3600000;
+    const sun = lightDirection(hour, 0.28);
+    const moon = lightDirection((hour + 12) % 24, -0.15);
+    const daylight = Math.max(0, Math.min(1, (sun[1] + 0.08) / 0.20));
     // blue background and green island
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-    gl.uniform1f(alpha, 1);
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(sky);
+    setLight(skyUniforms, sun, moon, daylight);
+    gl.uniform3fv(skyUniforms.forward, camera.forward);
+    gl.uniform3fv(skyUniforms.right, camera.right);
+    gl.uniform3fv(skyUniforms.up, camera.up);
+    gl.uniform2f(skyUniforms.viewSize, halfView * aspect, halfView);
+    gl.bindVertexArray(skyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.useProgram(scene);
+    setLight(sceneUniforms, sun, moon, daylight);
+    gl.uniformMatrix4fv(sceneUniforms.mvp, false, mvp);
+    gl.uniform1f(sceneUniforms.alpha, 1);
     gl.bindVertexArray(island.vao);
     gl.drawArrays(gl.TRIANGLES, 0, island.count);
 
     //.//////////// draw the island first and keep its depth for the water
     gl.enable(gl.BLEND);
     gl.depthMask(false);
-    gl.uniform1f(alpha, 0.78);
+    gl.uniform1f(sceneUniforms.alpha, 0.78);
     gl.bindVertexArray(water.vao);
     gl.drawArrays(gl.TRIANGLES, 0, water.count);
     gl.depthMask(true);
