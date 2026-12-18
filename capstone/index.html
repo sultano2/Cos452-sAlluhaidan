@@ -37,7 +37,7 @@ canvas:active { cursor: grabbing; }
 
 </head>
 <body>
-  <canvas id="scene" aria-label="A flat green island. Drag to orbit."></canvas>
+  <canvas id="scene" aria-label="A green island surrounded by water. Drag to orbit. Use the arrow keys to change time and Space to pause or resume."></canvas>
   <header class="clock-panel">
     <div class="calendar">
       <time id="date" datetime="2026-01-05">01/05/2026</time>
@@ -108,32 +108,62 @@ const vertexSource = `#version 300 es
   layout(location = 0) in vec3 a_position;
   layout(location = 1) in vec3 a_color;
   layout(location = 2) in vec3 a_normal;
-  uniform mat4 u_mvp;
+  uniform mat4 u_model;
+  uniform mat4 u_viewProjection;
   out vec3 v_color;
   out vec3 v_normal;
+  out vec3 v_position;
   void main() {
-    gl_Position = u_mvp * vec4(a_position, 1.0);
+    vec4 worldPosition = u_model * vec4(a_position, 1.0);
+    gl_Position = u_viewProjection * worldPosition;
     v_color = a_color;
-    v_normal = a_normal;
+    v_normal = mat3(u_model) * a_normal;
+    v_position = worldPosition.xyz;
   }
 `;
 
 const fragmentSource = `#version 300 es
-  precision mediump float;
+  precision highp float;
   in vec3 v_color;
   in vec3 v_normal;
+  in vec3 v_position;
   uniform vec3 u_sun;
   uniform vec3 u_moon;
   uniform float u_daylight;
   uniform float u_alpha;
+  uniform bool u_water;
+  uniform vec3 u_eye;
+  uniform float u_waveTime;
   out vec4 outColor;
+
+  vec3 waterReflection() {
+    vec3 toEye = u_eye - v_position;
+    vec3 view = normalize(toEye);
+    vec2 p = v_position.xz;
+    float rippleA = cos(dot(p, vec2(2.7, 3.8)) + u_waveTime * 2.0);
+    float rippleB = cos(dot(p, vec2(-3.0, 1.4)) - u_waveTime * 3.0);
+    float rippleStrength = 1.0 - smoothstep(16.0, 100.0, length(toEye));
+    vec3 normal = normalize(vec3((rippleA * 0.07 + rippleB * 0.09) * rippleStrength,
+                                 1.0, (rippleA * 0.10 - rippleB * 0.04) * rippleStrength));
+
+    // reflect the view off the ripples
+    vec3 reflected = reflect(-view, normal);
+    float sun = pow(max(dot(reflected, u_sun), 0.0), 56.0)
+              * smoothstep(0.005, 0.085, u_sun.y);
+    float moon = pow(max(dot(reflected, u_moon), 0.0), 78.0)
+               * smoothstep(0.005, 0.085, u_moon.y);
+    return sun * vec3(1.0, 0.68, 0.30) + moon * vec3(0.38, 0.57, 0.92);
+  }
+
   void main() {
     vec3 normal = normalize(v_normal);
     float sun = max(dot(normal, u_sun), 0.0) * smoothstep(0.0, 0.10, u_sun.y);
     float moon = max(dot(normal, u_moon), 0.0) * smoothstep(0.0, 0.10, u_moon.y);
     vec3 ambient = mix(vec3(0.23, 0.30, 0.47), vec3(0.62, 0.66, 0.68), u_daylight);
     vec3 light = ambient + sun * vec3(0.95, 0.78, 0.60) + moon * vec3(0.17, 0.25, 0.43);
-    outColor = vec4(v_color * light, u_alpha);
+    vec3 color = v_color * light;
+    if (u_water && u_eye.y > 0.0) color += waterReflection();
+    outColor = vec4(color, u_alpha);
   }
 `;
 
@@ -172,6 +202,10 @@ function multiply(a, b) {
   return result;
 }
 
+function translation(x, y, z) {
+  return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1];
+}
+
 function perspective(fov, aspect, near, far) {
   const f = 1 / Math.tan(fov / 2);
   const depth = 1 / (near - far);
@@ -199,13 +233,13 @@ function makeCamera(yaw, pitch, distance) {
   const up = cross(right, forward);
   const view = [right[0], up[0], -forward[0], 0, right[1], up[1], -forward[1], 0,
     right[2], up[2], -forward[2], 0, -dot(right, eye), -dot(up, eye), dot(forward, eye), 1];
-  return { forward, right, up, view };
+  return { eye, forward, right, up, view };
 }
 
 function addTriangle(vertices, a, b, c, color) {
   const ab = b.map((value, i) => value - a[i]);
   const ac = c.map((value, i) => value - a[i]);
-  // find which way the triangle faces
+  //// find which way the triangle faces
   const normal = normalize(cross(ab, ac));
   for (const point of [a, b, c]) vertices.push(...point, ...color, ...normal);
 }
@@ -257,7 +291,8 @@ function makeIsland() {
 
 function makeWater() {
   const color = [0.08, 0.38, 0.53];
-  const corners = [[-100, 0, -100], [-100, 0, 100], [100, 0, -100], [100, 0, 100]];
+  const size = 600;
+  const corners = [[-size, 0, -size], [-size, 0, size], [size, 0, -size], [size, 0, size]];
   const vertices = [];
   addTriangle(vertices, corners[0], corners[1], corners[2], color);
   addTriangle(vertices, corners[2], corners[1], corners[3], color);
@@ -294,9 +329,13 @@ function start() {
   const scene = createProgram(vertexSource, fragmentSource);
   const skyVao = gl.createVertexArray();
   const skyUniforms = getUniforms(sky, ['forward', 'right', 'up', 'viewSize', 'sun', 'moon', 'daylight']);
-  const sceneUniforms = getUniforms(scene, ['mvp', 'alpha', 'sun', 'moon', 'daylight']);
+  const sceneUniforms = getUniforms(scene, ['model', 'viewProjection', 'alpha',
+    'sun', 'moon', 'daylight', 'water', 'eye', 'waveTime']);
   const island = makeMesh(makeIsland());
   const water = makeMesh(makeWater());
+  ////// place the island slightly left of the camera target
+  const islandModel = translation(-1.1, 0, -0.6);
+  const waterModel = translation(0, 0, 0);
 
   const date = document.getElementById('date');
   const clock = document.getElementById('clock');
@@ -304,7 +343,8 @@ function start() {
   const paused = rates.indexOf(0);
   let speedIndex = paused;
   let lastSpeed = paused + 1;
-  let time = Date.UTC(2026, 0, 5, 7, 20);
+  const startTime = Date.UTC(2026, 0, 5, 7, 20);
+  let time = startTime;
   let lastFrame = null;
   let shownMinute = null;
 
@@ -322,7 +362,7 @@ function start() {
   });
 
   let yaw = 0;
-  let pitch = 0.38;
+  let pitch = 0.28;
   let drag = null;
   canvas.addEventListener('pointerdown', event => {
     if (drag || event.button !== 0) return;
@@ -346,7 +386,7 @@ function start() {
   gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
   function frame(timestamp) {
-    // use elapsed seconds so the clock runs at the same speed on different screens
+    ///// use elapsed seconds so the clock runs at the same speed on different screens
     const dt = lastFrame === null ? 0 : Math.min((timestamp - lastFrame) / 1000, 0.1);
     lastFrame = timestamp;
     time += rates[speedIndex] * dt * 3600000;
@@ -371,18 +411,18 @@ function start() {
     gl.viewport(0, 0, width, height);
 
     const aspect = width / height;
-    const halfView = Math.max(0.50, 0.44 / aspect);
+    const halfView = Math.max(0.50, 0.52 / aspect);
     const fov = 2 * Math.atan(halfView);
     const camera = makeCamera(yaw, pitch, 8.9);
-    const mvp = multiply(perspective(fov, aspect, 0.1, 250), camera.view);
+    const viewProjection = multiply(perspective(fov, aspect, 0.1, 250), camera.view);
 
-    // move the sun and moon with the clock
+    /////// move the sun and moon with the clock
     const day = 24 * 3600000;
     const hour = ((time % day + day) % day) / 3600000;
     const sun = lightDirection(hour, 0.28);
     const moon = lightDirection((hour + 12) % 24, -0.15);
     const daylight = Math.max(0, Math.min(1, (sun[1] + 0.08) / 0.20));
-    // blue background and green island
+    ////// blue background and green island
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.disable(gl.DEPTH_TEST);
     gl.useProgram(sky);
@@ -397,8 +437,10 @@ function start() {
     gl.enable(gl.DEPTH_TEST);
     gl.useProgram(scene);
     setLight(sceneUniforms, sun, moon, daylight);
-    gl.uniformMatrix4fv(sceneUniforms.mvp, false, mvp);
+    gl.uniformMatrix4fv(sceneUniforms.viewProjection, false, viewProjection);
+    gl.uniformMatrix4fv(sceneUniforms.model, false, islandModel);
     gl.uniform1f(sceneUniforms.alpha, 1);
+    gl.uniform1i(sceneUniforms.water, 0);
     gl.bindVertexArray(island.vao);
     gl.drawArrays(gl.TRIANGLES, 0, island.count);
 
@@ -406,6 +448,12 @@ function start() {
     gl.enable(gl.BLEND);
     gl.depthMask(false);
     gl.uniform1f(sceneUniforms.alpha, 0.78);
+    gl.uniform1i(sceneUniforms.water, 1);
+    gl.uniformMatrix4fv(sceneUniforms.model, false, waterModel);
+    gl.uniform3fv(sceneUniforms.eye, camera.eye);
+    ////// use the clock so ripples pause and reverse too
+    const waveTime = (time - startTime) / 3600000;
+    gl.uniform1f(sceneUniforms.waveTime, waveTime % (2 * Math.PI));
     gl.bindVertexArray(water.vao);
     gl.drawArrays(gl.TRIANGLES, 0, water.count);
     gl.depthMask(true);
